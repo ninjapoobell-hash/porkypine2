@@ -1,0 +1,512 @@
+name: Build Porky Pine APK
+
+# Runs automatically whenever you commit. The first run creates the app source
+# files in your repo, then every run builds a fresh APK.
+on:
+  push:
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Create app source files (first run only)
+        run: |
+          if [ -f app/build.gradle.kts ]; then echo "Source already exists, skipping"; exit 0; fi
+          mkdir -p "$(dirname settings.gradle.kts)"
+          cat > settings.gradle.kts << 'PP_EOF'
+          pluginManagement {
+              repositories {
+                  google()
+                  mavenCentral()
+                  gradlePluginPortal()
+              }
+          }
+          dependencyResolutionManagement {
+              repositoriesMode.set(RepositoriesMode.FAIL_ON_PROJECT_REPOS)
+              repositories {
+                  google()
+                  mavenCentral()
+              }
+          }
+          rootProject.name = "PorkyPine"
+          include(":app")
+          PP_EOF
+          mkdir -p "$(dirname build.gradle.kts)"
+          cat > build.gradle.kts << 'PP_EOF'
+          plugins {
+              id("com.android.application") version "8.5.2" apply false
+              id("org.jetbrains.kotlin.android") version "1.9.24" apply false
+          }
+          PP_EOF
+          mkdir -p "$(dirname gradle.properties)"
+          cat > gradle.properties << 'PP_EOF'
+          org.gradle.jvmargs=-Xmx2048m
+          android.useAndroidX=true
+          kotlin.code.style=official
+          PP_EOF
+          mkdir -p "$(dirname app/build.gradle.kts)"
+          cat > app/build.gradle.kts << 'PP_EOF'
+          plugins {
+              id("com.android.application")
+              id("org.jetbrains.kotlin.android")
+          }
+
+          android {
+              namespace = "com.porkypine"
+              compileSdk = 34
+
+              defaultConfig {
+                  applicationId = "com.porkypine"
+                  minSdk = 26
+                  targetSdk = 34
+                  versionCode = 1
+                  versionName = "0.1"
+              }
+              compileOptions {
+                  sourceCompatibility = JavaVersion.VERSION_17
+                  targetCompatibility = JavaVersion.VERSION_17
+              }
+              kotlinOptions {
+                  jvmTarget = "17"
+              }
+          }
+          PP_EOF
+          mkdir -p "$(dirname app/src/main/AndroidManifest.xml)"
+          cat > app/src/main/AndroidManifest.xml << 'PP_EOF'
+          <?xml version="1.0" encoding="utf-8"?>
+          <manifest xmlns:android="http://schemas.android.com/apk/res/android">
+              <uses-permission android:name="android.permission.INTERNET" />
+              <uses-permission android:name="android.permission.RECORD_AUDIO" />
+              <uses-permission android:name="com.android.alarm.permission.SET_ALARM" />
+              <queries>
+                  <intent>
+                      <action android:name="android.speech.RecognitionService" />
+                  </intent>
+                  <intent>
+                      <action android:name="android.intent.action.TTS_SERVICE" />
+                  </intent>
+              </queries>
+              <application
+                  android:label="Porky Pine"
+                  android:theme="@android:style/Theme.Material.NoActionBar">
+                  <activity android:name=".MainActivity" android:exported="true">
+                      <intent-filter>
+                          <action android:name="android.intent.action.MAIN" />
+                          <category android:name="android.intent.category.LAUNCHER" />
+                      </intent-filter>
+                  </activity>
+              </application>
+          </manifest>
+          PP_EOF
+          mkdir -p "$(dirname app/src/main/java/com/porkypine/MainActivity.kt)"
+          cat > app/src/main/java/com/porkypine/MainActivity.kt << 'PP_EOF'
+          package com.porkypine
+
+          import android.Manifest
+          import android.app.Activity
+          import android.content.ActivityNotFoundException
+          import android.content.Context
+          import android.content.Intent
+          import android.content.pm.PackageManager
+          import android.hardware.camera2.CameraCharacteristics
+          import android.hardware.camera2.CameraManager
+          import android.net.Uri
+          import android.os.Bundle
+          import android.os.Handler
+          import android.os.Looper
+          import android.provider.AlarmClock
+          import android.speech.RecognitionListener
+          import android.speech.RecognizerIntent
+          import android.speech.SpeechRecognizer
+          import android.speech.tts.TextToSpeech
+          import android.speech.tts.UtteranceProgressListener
+          import android.text.InputType
+          import android.view.WindowManager
+          import android.widget.Button
+          import android.widget.EditText
+          import android.widget.LinearLayout
+          import android.widget.ScrollView
+          import android.widget.TextView
+          import org.json.JSONArray
+          import org.json.JSONObject
+          import java.net.HttpURLConnection
+          import java.net.URL
+          import java.util.Locale
+          import kotlin.concurrent.thread
+
+          class MainActivity : Activity(), TextToSpeech.OnInitListener {
+
+              companion object {
+                  const val API_URL = "https://api.groq.com/openai/v1/chat/completions"
+                  const val MODEL = "llama-3.3-70b-versatile"
+                  val WAKE_WORDS = listOf("porky pine", "porkypine", "porkie pine", "pork pine", "porcupine")
+                  const val SYSTEM = "You are Porky Pine, a voice assistant on the user's Android phone. " +
+                      "Replies are read aloud, so use one or two short sentences with no markdown. " +
+                      "Use your tools to act on the phone when asked. If a request is unclear, ask a brief question."
+              }
+
+              private lateinit var tts: TextToSpeech
+              private var recognizer: SpeechRecognizer? = null
+              private lateinit var logView: TextView
+              private lateinit var keyInput: EditText
+              private lateinit var wakeBtn: Button
+              private var wakeMode = false
+              private var awaiting = false
+              private var errorCount = 0
+              private var history = JSONArray()
+              private val handler = Handler(Looper.getMainLooper())
+              private val prefs by lazy { getSharedPreferences("pp", Context.MODE_PRIVATE) }
+              private val tools: JSONArray by lazy { buildTools() }
+
+              override fun onCreate(savedInstanceState: Bundle?) {
+                  super.onCreate(savedInstanceState)
+                  tts = TextToSpeech(this, this)
+
+                  val root = LinearLayout(this)
+                  root.orientation = LinearLayout.VERTICAL
+                  root.setPadding(40, 100, 40, 40)
+
+                  keyInput = EditText(this)
+                  keyInput.hint = "Paste Groq API key here"
+                  keyInput.inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_PASSWORD
+                  root.addView(keyInput)
+
+                  val saveBtn = Button(this)
+                  saveBtn.text = "Save key"
+                  saveBtn.setOnClickListener {
+                      prefs.edit().putString("key", keyInput.text.toString().trim()).apply()
+                      keyInput.setText("")
+                      log("Key saved.")
+                  }
+                  root.addView(saveBtn)
+
+                  val talkBtn = Button(this)
+                  talkBtn.text = "Talk (one request)"
+                  talkBtn.setOnClickListener {
+                      wakeMode = false
+                      awaiting = false
+                      startListening()
+                  }
+                  root.addView(talkBtn)
+
+                  wakeBtn = Button(this)
+                  wakeBtn.text = "Wake mode: OFF"
+                  wakeBtn.setOnClickListener { toggleWake() }
+                  root.addView(wakeBtn)
+
+                  logView = TextView(this)
+                  logView.textSize = 16f
+                  val scroll = ScrollView(this)
+                  scroll.addView(logView)
+                  root.addView(scroll, LinearLayout.LayoutParams(-1, 0, 1f))
+                  setContentView(root)
+
+                  if (checkSelfPermission(Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) {
+                      requestPermissions(arrayOf(Manifest.permission.RECORD_AUDIO), 1)
+                  }
+                  log("Enter your Groq key, then tap Talk or turn on Wake mode.")
+              }
+
+              override fun onInit(status: Int) {
+                  tts.language = Locale.getDefault()
+                  tts.setOnUtteranceProgressListener(object : UtteranceProgressListener() {
+                      override fun onStart(utteranceId: String?) {}
+                      override fun onDone(utteranceId: String?) { if (wakeMode) restartSoon() }
+                      @Deprecated("Deprecated in Java")
+                      override fun onError(utteranceId: String?) { if (wakeMode) restartSoon() }
+                  })
+              }
+
+              private fun toggleWake() {
+                  wakeMode = !wakeMode
+                  awaiting = false
+                  errorCount = 0
+                  wakeBtn.text = if (wakeMode) "Wake mode: ON (say Porky Pine)" else "Wake mode: OFF"
+                  if (wakeMode) {
+                      window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+                      startListening()
+                  } else {
+                      window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+                      handler.removeCallbacksAndMessages(null)
+                      recognizer?.cancel()
+                  }
+              }
+
+              private fun log(s: String) {
+                  runOnUiThread { logView.append(s + "\n") }
+              }
+
+              private fun say(text: String) {
+                  log("Porky: $text")
+                  tts.speak(text, TextToSpeech.QUEUE_FLUSH, null, "pp")
+              }
+
+              private fun restartSoon(delayMs: Long = 700) {
+                  handler.postDelayed({ if (wakeMode) startListening() }, delayMs)
+              }
+
+              private fun startListening() {
+                  if (!SpeechRecognizer.isRecognitionAvailable(this)) {
+                      log("Speech recognition isn't available on this phone.")
+                      return
+                  }
+                  runOnUiThread {
+                      recognizer?.destroy()
+                      val r = SpeechRecognizer.createSpeechRecognizer(this)
+                      recognizer = r
+                      r.setRecognitionListener(object : RecognitionListener {
+                          override fun onResults(results: Bundle?) {
+                              errorCount = 0
+                              val text = results?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)
+                                  ?.firstOrNull()?.lowercase(Locale.getDefault()) ?: ""
+                              handleHeard(text)
+                          }
+                          override fun onError(error: Int) {
+                              if (wakeMode) {
+                                  errorCount++
+                                  val backoff = (errorCount * 1000L).coerceAtMost(5000L)
+                                  restartSoon(backoff)
+                              } else {
+                                  log("Listen error code $error")
+                              }
+                          }
+                          override fun onReadyForSpeech(params: Bundle?) {}
+                          override fun onBeginningOfSpeech() {}
+                          override fun onRmsChanged(rmsdB: Float) {}
+                          override fun onBufferReceived(buffer: ByteArray?) {}
+                          override fun onEndOfSpeech() {}
+                          override fun onPartialResults(partialResults: Bundle?) {}
+                          override fun onEvent(eventType: Int, params: Bundle?) {}
+                      })
+                      val i = Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH)
+                      i.putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM)
+                      r.startListening(i)
+                  }
+              }
+
+              private fun handleHeard(text: String) {
+                  log("Heard: $text")
+                  if (text.isBlank()) {
+                      if (wakeMode) restartSoon()
+                      return
+                  }
+                  var cmd = text
+                  if (wakeMode) {
+                      if (awaiting) {
+                          awaiting = false
+                          if (cmd.length < 2) {
+                              restartSoon()
+                              return
+                          }
+                      } else {
+                          var best = -1
+                          var bestWord = ""
+                          for (w in WAKE_WORDS) {
+                              val i = text.indexOf(w)
+                              if (i != -1 && (best == -1 || i < best)) {
+                                  best = i
+                                  bestWord = w
+                              }
+                          }
+                          if (best == -1) {
+                              restartSoon()
+                              return
+                          }
+                          cmd = text.substring(best + bestWord.length).trim(' ', ',', '.')
+                          if (cmd.isEmpty()) {
+                              awaiting = true
+                              say("Yes?")
+                              return
+                          }
+                      }
+                  }
+                  askGroq(cmd)
+              }
+
+              private fun askGroq(text: String) {
+                  thread {
+                      try {
+                          if (history.length() > 30) history = JSONArray()
+                          history.put(JSONObject().put("role", "user").put("content", text))
+                          var reply = "Done."
+                          for (step in 0 until 5) {
+                              val msgs = JSONArray()
+                              msgs.put(JSONObject().put("role", "system").put("content", SYSTEM))
+                              for (i in 0 until history.length()) msgs.put(history.get(i))
+                              val body = JSONObject()
+                                  .put("model", MODEL)
+                                  .put("messages", msgs)
+                                  .put("tools", tools)
+                                  .put("max_tokens", 400)
+                              val msg = post(body).getJSONArray("choices").getJSONObject(0).getJSONObject("message")
+                              val content = if (msg.isNull("content")) "" else msg.getString("content")
+                              val calls = msg.optJSONArray("tool_calls")
+                              val entry = JSONObject().put("role", "assistant").put("content", content)
+                              if (calls != null && calls.length() > 0) {
+                                  entry.put("tool_calls", calls)
+                                  history.put(entry)
+                                  for (k in 0 until calls.length()) {
+                                      val c = calls.getJSONObject(k)
+                                      val fn = c.getJSONObject("function")
+                                      val args = JSONObject(fn.optString("arguments", "{}"))
+                                      val result = runTool(fn.getString("name"), args)
+                                      history.put(
+                                          JSONObject().put("role", "tool")
+                                              .put("tool_call_id", c.getString("id"))
+                                              .put("content", result)
+                                      )
+                                  }
+                              } else {
+                                  history.put(entry)
+                                  if (content.isNotBlank()) reply = content.trim()
+                                  break
+                              }
+                          }
+                          say(reply)
+                      } catch (e: Exception) {
+                          history = JSONArray()
+                          log("Error: " + e.message)
+                          say("Sorry, something went wrong.")
+                      }
+                  }
+              }
+
+              private fun post(body: JSONObject): JSONObject {
+                  val c = URL(API_URL).openConnection() as HttpURLConnection
+                  c.requestMethod = "POST"
+                  c.setRequestProperty("Authorization", "Bearer " + (prefs.getString("key", "") ?: ""))
+                  c.setRequestProperty("Content-Type", "application/json")
+                  c.setRequestProperty("User-Agent", "porkypine-android/0.1")
+                  c.doOutput = true
+                  c.connectTimeout = 30000
+                  c.readTimeout = 60000
+                  c.outputStream.use { it.write(body.toString().toByteArray()) }
+                  val code = c.responseCode
+                  val stream = if (code in 200..299) c.inputStream else c.errorStream
+                  val text = stream.bufferedReader().use { it.readText() }
+                  if (code !in 200..299) throw RuntimeException("HTTP $code: " + text.take(200))
+                  return JSONObject(text)
+              }
+
+              private fun runTool(name: String, a: JSONObject): String = try {
+                  when (name) {
+                      "flashlight" -> torch(a.optBoolean("on"))
+                      "open_url" -> {
+                          val raw = a.getString("url").trim()
+                          val url = if (raw.startsWith("http://") || raw.startsWith("https://")) raw else "https://$raw"
+                          runOnUiThread {
+                              try {
+                                  startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(url)))
+                              } catch (e: ActivityNotFoundException) {
+                                  log("No app found to open: $url")
+                              }
+                          }
+                          "done"
+                      }
+                      "set_timer" -> {
+                          val s = a.getInt("seconds")
+                          runOnUiThread {
+                              try {
+                                  startActivity(
+                                      Intent(AlarmClock.ACTION_SET_TIMER)
+                                          .putExtra(AlarmClock.EXTRA_LENGTH, s)
+                                          .putExtra(AlarmClock.EXTRA_SKIP_UI, true)
+                                  )
+                              } catch (e: ActivityNotFoundException) {
+                                  log("No clock app found for timer.")
+                              }
+                          }
+                          "done"
+                      }
+                      "set_alarm" -> {
+                          val h = a.getInt("hour")
+                          val m = a.getInt("minute")
+                          runOnUiThread {
+                              try {
+                                  startActivity(
+                                      Intent(AlarmClock.ACTION_SET_ALARM)
+                                          .putExtra(AlarmClock.EXTRA_HOUR, h)
+                                          .putExtra(AlarmClock.EXTRA_MINUTES, m)
+                                          .putExtra(AlarmClock.EXTRA_SKIP_UI, true)
+                                  )
+                              } catch (e: ActivityNotFoundException) {
+                                  log("No clock app found for alarm.")
+                              }
+                          }
+                          "done"
+                      }
+                      else -> "unknown tool"
+                  }
+              } catch (e: Exception) {
+                  "failed: " + e.message
+              }
+
+              private fun torch(on: Boolean): String {
+                  val cm = getSystemService(Context.CAMERA_SERVICE) as CameraManager
+                  val id = cm.cameraIdList.firstOrNull {
+                      cm.getCameraCharacteristics(it).get(CameraCharacteristics.FLASH_INFO_AVAILABLE) == true
+                  } ?: return "failed: no flashlight found on this device"
+                  cm.setTorchMode(id, on)
+                  return "done"
+              }
+
+              private fun prop(type: String) = JSONObject().put("type", type)
+
+              private fun tool(name: String, desc: String, props: JSONObject, req: List<String>) = JSONObject()
+                  .put("type", "function")
+                  .put(
+                      "function", JSONObject().put("name", name).put("description", desc)
+                          .put(
+                              "parameters", JSONObject().put("type", "object")
+                                  .put("properties", props).put("required", JSONArray(req))
+                          )
+                  )
+
+              private fun buildTools(): JSONArray = JSONArray()
+                  .put(tool("flashlight", "Turn the flashlight on or off.", JSONObject().put("on", prop("boolean")), listOf("on")))
+                  .put(tool("open_url", "Open a web page.", JSONObject().put("url", prop("string")), listOf("url")))
+                  .put(tool("set_timer", "Start a countdown timer.", JSONObject().put("seconds", prop("integer")), listOf("seconds")))
+                  .put(
+                      tool(
+                          "set_alarm", "Set an alarm, 24-hour time.",
+                          JSONObject().put("hour", prop("integer")).put("minute", prop("integer")),
+                          listOf("hour", "minute")
+                      )
+                  )
+
+              override fun onDestroy() {
+                  handler.removeCallbacksAndMessages(null)
+                  recognizer?.destroy()
+                  tts.shutdown()
+                  super.onDestroy()
+              }
+          }
+          PP_EOF
+          git config user.name "porkypine-bot"
+          git config user.email "porkypine-bot@users.noreply.github.com"
+          git add -A
+          git commit -m "Add Porky Pine app source"
+          git push
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: "8.7"
+
+      - name: Build debug APK
+        run: gradle assembleDebug --no-daemon
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: porkypine-apk
+          path: app/build/outputs/apk/debug/app-debug.apk
